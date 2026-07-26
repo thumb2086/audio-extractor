@@ -23,8 +23,7 @@ class AudioTrack {
   String get chLabel => '$channels ch';
   String get srLabel => sampleRate == 0 ? '?' : '${(sampleRate/1000).toStringAsFixed(0)}kHz';
   String get brLabel => bitRate == 0 ? '?' : '${(bitRate/1000).toStringAsFixed(0)}k';
-  bool get isSilence => bitRate > 0 && bitRate < 10000;
-  String get detail => 't$index: $codec $chLabel $srLabel ${isSilence ? "⚠silence" : brLabel}';
+  String get detail => 't$index: $codec $chLabel $srLabel ${bitRate > 0 && bitRate < 10000 ? "⚠silence" : brLabel}';
 }
 
 class VideoFile {
@@ -61,13 +60,16 @@ class VideoFile {
 
 class Config {
   String sourceDir, outputDir, format, bitrate;
-  Config({this.sourceDir = '', this.outputDir = '', this.format = 'aac', this.bitrate = '384k'});
-  Map<String, dynamic> toJson() => {'sourceDir': sourceDir, 'outputDir': outputDir, 'format': format, 'bitrate': bitrate};
+  int lufsTarget, silenceThreshold;
+  Config({this.sourceDir = '', this.outputDir = '', this.format = 'aac', this.bitrate = '384k', this.lufsTarget = -14, this.silenceThreshold = 10000});
+  Map<String, dynamic> toJson() => {'sourceDir': sourceDir, 'outputDir': outputDir, 'format': format, 'bitrate': bitrate, 'lufsTarget': lufsTarget, 'silenceThreshold': silenceThreshold};
   factory Config.fromJson(Map<String, dynamic> j) => Config(
     sourceDir: j['sourceDir'] as String? ?? '',
     outputDir: j['outputDir'] as String? ?? '',
     format: j['format'] as String? ?? 'aac',
     bitrate: j['bitrate'] as String? ?? '384k',
+    lufsTarget: j['lufsTarget'] as int? ?? -14,
+    silenceThreshold: j['silenceThreshold'] as int? ?? 10000,
   );
 }
 
@@ -139,7 +141,7 @@ class FFprobe {
 class Extractor {
   static Future<void> run({
     required String src, required List<int> trackIds, required String outDir,
-    required String format, required String bitrate, required bool loudnorm,
+    required String format, required String bitrate, required int lufsTarget,
     required void Function(String) onLog, required VoidCallback onProgress,
     required bool Function() canceled,
   }) async {
@@ -152,8 +154,10 @@ class Extractor {
       final out = p.join(outDir, '${stem}_track$tidx$ext');
       if (await File(out).exists()) { onLog('SKIP $stem\_track$tidx$ext (exists)'); onProgress(); continue; }
       final args = ['-y','-i',src,'-map','0:$tidx','-vn'];
-      if (format == 'aac') { args.addAll(['-c:a','aac','-b:a',bitrate]); if (loudnorm) args.addAll(['-af','loudnorm=I=-14:LRA=1:TP=-1']); }
-      else if (format == 'flac') args.addAll(['-c:a','flac']);
+      if (format == 'aac') {
+        args.addAll(['-c:a','aac','-b:a',bitrate]);
+        args.addAll(['-af','loudnorm=I=$lufsTarget:LRA=1:TP=-1']);
+      } else if (format == 'flac') args.addAll(['-c:a','flac']);
       else args.addAll(['-c:a','pcm_s16le']);
       args.add(out);
       try {
@@ -205,7 +209,14 @@ class _State extends State<HomePage> {
 
   void _tryCache() {
     final cached = AppData.loadCache(_config.sourceDir);
-    if (cached != null) { _files = cached; for (int i=0; i<_files.length; i++) { if (_files[i].tracks.any((t) => !t.isSilence)) _sel.add(i); } setState(() {}); }
+    if (cached != null) {
+      _files = cached;
+      final thr = _config.silenceThreshold;
+      for (int i=0; i<_files.length; i++) {
+        if (_files[i].tracks.any((t) => t.bitRate <= 0 || t.bitRate >= thr)) _sel.add(i);
+      }
+      setState(() {});
+    }
   }
 
   Future<void> _pickSource() async {
@@ -228,7 +239,10 @@ class _State extends State<HomePage> {
     }
     AppData.saveCache(_config.sourceDir, files);
     if (!mounted) return;
-    setState(() { _files = files; _scanning = false; for (int i=0; i<files.length; i++) { if (files[i].tracks.any((t) => !t.isSilence)) _sel.add(i); } });
+    setState(() { _files = files; _scanning = false;
+      final thr = _config.silenceThreshold;
+      for (int i=0; i<files.length; i++) { if (files[i].tracks.any((t) => t.bitRate <= 0 || t.bitRate >= thr)) _sel.add(i); }
+    });
   }
 
   void _selAll() => setState(() => _sel.addAll(List.generate(_files.length, (i) => i)));
@@ -243,17 +257,18 @@ class _State extends State<HomePage> {
   Future<void> _start() async {
     if (_sel.isEmpty) { _snack('No files selected'); return; }
     _done = 0; _total = 0; _logs.clear();
-    for (final i in _sel) { _total += _files[i].tracks.where((t) => !t.isSilence).length; }
+    final thr = _config.silenceThreshold;
+    for (final i in _sel) { _total += _files[i].tracks.where((t) => t.bitRate <= 0 || t.bitRate >= thr).length; }
     if (_total == 0) _total = 1;
     setState(() { _running = true; _cancel = false; });
     for (final i in _sel) {
       if (_cancel) break;
       final f = _files[i];
-      final ids = f.tracks.where((t) => !t.isSilence).map((t) => t.index).toList();
+      final ids = f.tracks.where((t) => t.bitRate <= 0 || t.bitRate >= thr).map((t) => t.index).toList();
       if (ids.isEmpty) continue;
       await Extractor.run(
         src: f.path, trackIds: ids, outDir: _config.outputDir,
-        format: _config.format, bitrate: _config.bitrate, loudnorm: _config.format == 'aac',
+        format: _config.format, bitrate: _config.bitrate, lufsTarget: _config.lufsTarget,
         onLog: (l) { if (!mounted) return; setState(() => _logs.add(l)); WidgetsBinding.instance.addPostFrameCallback((_) { if (_logCtrl.hasClients) _logCtrl.jumpTo(_logCtrl.position.maxScrollExtent); }); },
         onProgress: () { if (!mounted) return; setState(() => _done++); },
         canceled: () => _cancel,
@@ -266,14 +281,65 @@ class _State extends State<HomePage> {
 
   void _snack(String s) => ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(s)));
 
+  void _showSettings() {
+    int lufs = _config.lufsTarget;
+    int thr = _config.silenceThreshold;
+    showDialog(context: context, builder: (ctx) {
+      return StatefulBuilder(builder: (ctx, setDlg) {
+        return AlertDialog(
+          title: const Text('Settings'),
+          content: SizedBox(
+            width: 320,
+            child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text('LUFS Target', style: Theme.of(ctx).textTheme.labelMedium),
+              const SizedBox(height: 4),
+              Slider(
+                value: lufs.toDouble(), min: -30, max: 0, divisions: 30,
+                label: '$lufs LUFS',
+                onChanged: (v) => setDlg(() => lufs = v.round()),
+              ),
+              Text('$lufs LUFS ${lufs == -14 ? "(YouTube)" : lufs == -16 ? "(Podcast)" : lufs == -23 ? "(Broadcast)" : ""}',
+                  style: Theme.of(ctx).textTheme.bodySmall),
+              const SizedBox(height: 16),
+              Text('Silence threshold (bitrate)', style: Theme.of(ctx).textTheme.labelMedium),
+              const SizedBox(height: 4),
+              DropdownButtonFormField<int>(
+                initialValue: thr,
+                items: [5000, 10000, 20000, 50000, 100000].map((v) => DropdownMenuItem(value: v, child: Text('$v bps'))).toList(),
+                onChanged: (v) { if (v != null) setDlg(() => thr = v); },
+                decoration: const InputDecoration(isDense: true, contentPadding: EdgeInsets.symmetric(horizontal: 8, vertical: 8), border: OutlineInputBorder()),
+              ),
+              Text('Tracks below this bitrate are considered silence and skipped', style: Theme.of(ctx).textTheme.labelSmall?.copyWith(color: Theme.of(ctx).colorScheme.onSurfaceVariant)),
+            ]),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+            FilledButton(onPressed: () {
+              _config.lufsTarget = lufs;
+              _config.silenceThreshold = thr;
+              AppData.saveConfig(_config);
+              setState(() {});
+              Navigator.pop(ctx);
+            }, child: const Text('Save')),
+          ],
+        );
+      });
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final t = Theme.of(context);
     return Scaffold(
       appBar: AppBar(title: const Text('Audio Extractor'), centerTitle: true,
         actions: [
+          IconButton(
+            icon: const Icon(Icons.settings),
+            tooltip: 'Settings',
+            onPressed: _showSettings,
+          ),
           if (_files.isNotEmpty) Padding(
-            padding: const EdgeInsets.only(right: 12),
+            padding: const EdgeInsets.only(right: 8),
             child: Text('${_files.length} files  ${_sel.isNotEmpty ? "| ${_sel.length} selected" : ""}', style: t.textTheme.bodySmall),
           ),
         ],
@@ -340,7 +406,10 @@ class _State extends State<HomePage> {
                     onChanged: _running ? null : (v) { _config.bitrate = v!; AppData.saveConfig(_config); setState(() {}); },
                   )),
                   const SizedBox(width: 8),
-                  Text('-14 LUFS', style: t.textTheme.labelSmall),
+                  GestureDetector(
+                    onTap: _showSettings,
+                    child: Text('${_config.lufsTarget} LUFS', style: t.textTheme.labelSmall?.copyWith(decoration: TextDecoration.underline)),
+                  ),
                 ],
                 const Spacer(),
                 FilledButton.icon(
