@@ -1,549 +1,427 @@
+import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:path/path.dart' as p;
 
-import 'models/video_file.dart';
-import 'models/extract_config.dart';
-import 'services/ffprobe_service.dart';
-import 'services/extract_service.dart';
-import 'l10n/app_localizations.dart';
+// ─── models ───
 
-void main() {
-  WidgetsFlutterBinding.ensureInitialized();
-  runApp(const AudioExtractorApp());
+class AudioTrack {
+  final int index;
+  final String codec;
+  final int channels;
+  final int sampleRate;
+  final int bitRate;
+  const AudioTrack({required this.index, required this.codec, required this.channels, required this.sampleRate, required this.bitRate});
+  factory AudioTrack.fromJson(Map<String, dynamic> j) => AudioTrack(
+    index: j['index'] as int, codec: j['codec_name'] as String? ?? '?',
+    channels: int.tryParse(j['channels']?.toString() ?? '') ?? 0,
+    sampleRate: int.tryParse(j['sample_rate']?.toString() ?? '') ?? 0,
+    bitRate: int.tryParse(j['bit_rate']?.toString() ?? '') ?? 0,
+  );
+  String get chLabel => '$channels ch';
+  String get srLabel => sampleRate == 0 ? '?' : '${(sampleRate/1000).toStringAsFixed(0)}kHz';
+  String get brLabel => bitRate == 0 ? '?' : '${(bitRate/1000).toStringAsFixed(0)}k';
+  bool get isSilence => bitRate > 0 && bitRate < 10000;
+  String get detail => 't$index: $codec $chLabel $srLabel ${isSilence ? "⚠silence" : brLabel}';
 }
 
-class AudioExtractorApp extends StatelessWidget {
-  const AudioExtractorApp({super.key});
+class VideoFile {
+  final String path;
+  final String name;
+  final int size;
+  final double duration;
+  final List<AudioTrack> tracks;
+  final DateTime mtime;
+  VideoFile({required this.path, required this.name, required this.size, required this.duration, required this.tracks, required this.mtime});
+  int get trackCount => tracks.length;
+  String get sizeLabel {
+    final b = size;
+    if (b < 1024) return '${b}B';
+    if (b < 1048576) return '${(b/1024).toStringAsFixed(1)}KB';
+    if (b < 1073741824) return '${(b/1048576).toStringAsFixed(1)}MB';
+    return '${(b/1073741824).toStringAsFixed(1)}GB';
+  }
+  String get durLabel {
+    final t = duration.toInt(); final h = t ~/ 3600; final m = (t%3600) ~/ 60; final s = t % 60;
+    return h > 0 ? '${h}h${m.toString().padLeft(2,'0')}m' : '${m}m${s.toString().padLeft(2,'0')}s';
+  }
+  Map<String, dynamic> toJson() => {
+    'path': path, 'name': name, 'size': size, 'duration': duration, 'mtime': mtime.toIso8601String(),
+    'tracks': tracks.map((t) => {'index': t.index, 'codec_name': t.codec, 'channels': t.channels, 'sample_rate': t.sampleRate, 'bit_rate': t.bitRate}).toList(),
+  };
+  factory VideoFile.fromJson(Map<String, dynamic> j) => VideoFile(
+    path: j['path'] as String, name: j['name'] as String, size: j['size'] as int,
+    duration: (j['duration'] as num).toDouble(),
+    tracks: (j['tracks'] as List).map((t) => AudioTrack.fromJson(t as Map<String, dynamic>)).toList(),
+    mtime: DateTime.tryParse(j['mtime'] as String? ?? '') ?? DateTime(2000),
+  );
+}
 
-  @override
-  Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'Audio Extractor',
-      debugShowCheckedModeBanner: false,
-      localizationsDelegates: AppLocalizations.localizationsDelegates,
-      supportedLocales: AppLocalizations.supportedLocales,
-      theme: ThemeData(
-        colorSchemeSeed: Colors.indigo,
-        useMaterial3: true,
-        brightness: Brightness.light,
-      ),
-      darkTheme: ThemeData(
-        colorSchemeSeed: Colors.indigo,
-        useMaterial3: true,
-        brightness: Brightness.dark,
-      ),
-      themeMode: ThemeMode.system,
-      home: const HomePage(),
-    );
+class Config {
+  String sourceDir, outputDir, format, bitrate;
+  Config({this.sourceDir = '', this.outputDir = '', this.format = 'aac', this.bitrate = '384k'});
+  Map<String, dynamic> toJson() => {'sourceDir': sourceDir, 'outputDir': outputDir, 'format': format, 'bitrate': bitrate};
+  factory Config.fromJson(Map<String, dynamic> j) => Config(
+    sourceDir: j['sourceDir'] as String? ?? '',
+    outputDir: j['outputDir'] as String? ?? '',
+    format: j['format'] as String? ?? 'aac',
+    bitrate: j['bitrate'] as String? ?? '384k',
+  );
+}
+
+// ─── services ───
+
+class AppData {
+  static String get _dir => '${Platform.environment['LOCALAPPDATA'] ?? Platform.environment['TEMP'] ?? '.'}\\AudioExtractor';
+  static String get configFile => '$_dir\\config.json';
+  static String cacheFile(String dir) => '$_dir\\cache_${_safe(dir)}.json';
+
+  static String _safe(String s) => s.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
+
+  static Config loadConfig() {
+    try { return Config.fromJson(jsonDecode(File(configFile).readAsStringSync()) as Map<String, dynamic>); }
+    catch (_) { return Config(); }
+  }
+  static void saveConfig(Config c) {
+    Directory(_dir).createSync(recursive: true);
+    File(configFile).writeAsStringSync(jsonEncode(c.toJson()));
+  }
+
+  static List<VideoFile>? loadCache(String dir) {
+    try {
+      final f = File(cacheFile(dir));
+      if (!f.existsSync()) return null;
+      final data = jsonDecode(f.readAsStringSync()) as Map<String, dynamic>;
+      final cached = (data['files'] as List).map((e) => VideoFile.fromJson(e as Map<String, dynamic>)).toList();
+      final mtimes = (data['mtimes'] as List<dynamic>).map((e) => DateTime.tryParse(e as String) ?? DateTime(2000)).toList();
+      for (int i = 0; i < cached.length && i < mtimes.length; i++) {
+        final cur = File(cached[i].path);
+        if (!cur.existsSync() || cur.lastModifiedSync().millisecondsSinceEpoch != mtimes[i].millisecondsSinceEpoch) return null;
+      }
+      return cached;
+    } catch (_) { return null; }
+  }
+  static void saveCache(String dir, List<VideoFile> files) {
+    try {
+      Directory(_dir).createSync(recursive: true);
+      File(cacheFile(dir)).writeAsStringSync(jsonEncode({
+        'files': files.map((f) => f.toJson()).toList(),
+        'mtimes': files.map((f) => f.mtime.toIso8601String()).toList(),
+      }));
+    } catch (_) {}
   }
 }
 
-// ──────────────────────────── Home Page ────────────────────────────
+class FFprobe {
+  static Future<VideoFile?> probe(String path) async {
+    try {
+      final r = await Process.run('ffprobe', ['-v','quiet','-print_format','json',
+        '-show_entries','stream=index,codec_type,codec_name,channels,sample_rate,bit_rate:format=duration,size', path],
+      ).timeout(const Duration(seconds: 30));
+      if (r.exitCode != 0) return null;
+      final data = jsonDecode(r.stdout as String) as Map<String, dynamic>;
+      final fmt = data['format'] as Map<String, dynamic>? ?? {};
+      final streams = data['streams'] as List<dynamic>? ?? [];
+      return VideoFile(
+        path: path, name: p.basename(path),
+        size: int.tryParse(fmt['size']?.toString() ?? '') ?? 0,
+        duration: double.tryParse(fmt['duration']?.toString() ?? '') ?? 0,
+        mtime: File(path).lastModifiedSync(),
+        tracks: streams.where((s) => (s as Map<String, dynamic>)['codec_type'] == 'audio')
+            .map((s) => AudioTrack.fromJson(s as Map<String, dynamic>)).toList(),
+      );
+    } catch (_) { return null; }
+  }
+}
+
+class Extractor {
+  static Future<void> run({
+    required String src, required List<int> trackIds, required String outDir,
+    required String format, required String bitrate, required bool loudnorm,
+    required void Function(String) onLog, required VoidCallback onProgress,
+    required bool Function() canceled,
+  }) async {
+    final d = Directory(outDir);
+    if (!await d.exists()) await d.create(recursive: true);
+    final stem = p.basenameWithoutExtension(src);
+    for (final tidx in trackIds) {
+      if (canceled()) break;
+      final ext = switch (format) { 'wav' => '.wav', 'flac' => '.flac', _ => '.aac' };
+      final out = p.join(outDir, '${stem}_track$tidx$ext');
+      if (await File(out).exists()) { onLog('SKIP $stem\_track$tidx$ext (exists)'); onProgress(); continue; }
+      final args = ['-y','-i',src,'-map','0:$tidx','-vn'];
+      if (format == 'aac') { args.addAll(['-c:a','aac','-b:a',bitrate]); if (loudnorm) args.addAll(['-af','loudnorm=I=-14:LRA=1:TP=-1']); }
+      else if (format == 'flac') args.addAll(['-c:a','flac']);
+      else args.addAll(['-c:a','pcm_s16le']);
+      args.add(out);
+      try {
+        final r = await Process.run('ffmpeg', args).timeout(const Duration(hours: 1));
+        if (r.exitCode == 0) onLog('OK  ${p.basename(out)}');
+        else { var e = r.stderr as String; if (e.length > 200) e = e.substring(0,200); onLog('FAIL ${p.basename(out)}: ${e.replaceAll('\n',' ')}'); }
+      } catch (e) { onLog('FAIL ${p.basename(out)}: $e'); }
+      onProgress();
+    }
+  }
+}
+
+// ─── app ───
+
+void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  runApp(MaterialApp(
+    debugShowCheckedModeBanner: false,
+    title: 'Audio Extractor',
+    theme: ThemeData(colorSchemeSeed: Colors.indigo, useMaterial3: true, brightness: Brightness.light),
+    darkTheme: ThemeData(colorSchemeSeed: Colors.indigo, useMaterial3: true, brightness: Brightness.dark),
+    themeMode: ThemeMode.system,
+    home: const HomePage(),
+  ));
+}
 
 class HomePage extends StatefulWidget {
   const HomePage({super.key});
   @override
-  State<HomePage> createState() => _HomePageState();
+  State<HomePage> createState() => _State();
 }
 
-class _HomePageState extends State<HomePage> {
-  int _step = 0;
-  final _config = ExtractConfig();
-
-  bool _scanning = false;
+class _State extends State<HomePage> {
+  final _config = AppData.loadConfig();
   List<VideoFile> _files = [];
-  final Set<int> _selected = {};
-
-  bool _running = false;
-  bool _cancelFlag = false;
-  int _progressDone = 0;
-  int _progressTotal = 1;
-  final List<LogLine> _logLines = [];
-  final ScrollController _logCtrl = ScrollController();
+  final Set<int> _sel = {};
+  bool _scanning = false, _running = false, _cancel = false;
+  int _done = 0, _total = 1;
+  final List<String> _logs = [];
+  final _logCtrl = ScrollController();
 
   @override
   void initState() {
     super.initState();
-    final home = Platform.environment['USERPROFILE'] ?? '';
-    _config.sourceDir = p.joinAll([home, 'Videos', 'Overwolf', 'Insights Capture']);
-    if (!Directory(_config.sourceDir).existsSync()) {
-      _config.sourceDir = p.join(home, 'Videos');
+    if (_config.sourceDir.isNotEmpty && Directory(_config.sourceDir).existsSync()) {
+      _tryCache();
     }
-    _config.outputDir = p.join(_config.sourceDir, 'extracted_audio');
+  }
+
+  void _tryCache() {
+    final cached = AppData.loadCache(_config.sourceDir);
+    if (cached != null) { _files = cached; for (int i=0; i<_files.length; i++) { if (_files[i].tracks.any((t) => !t.isSilence)) _sel.add(i); } setState(() {}); }
   }
 
   Future<void> _pickSource() async {
     final d = await FilePicker.getDirectoryPath();
-    if (d != null) {
-      _config.sourceDir = d;
-      _config.outputDir = p.join(d, 'extracted_audio');
-      setState(() {});
-    }
+    if (d == null) return;
+    _config.sourceDir = d; _config.outputDir = p.join(d, 'extracted_audio');
+    AppData.saveConfig(_config);
+    _tryCache();
   }
 
   Future<void> _scan() async {
-    setState(() {
-      _scanning = true;
-      _files = [];
-      _selected.clear();
-    });
-
-    final files = await FFprobeService.scanDirectory(_config.sourceDir);
+    setState(() { _scanning = true; _files = []; _sel.clear(); });
+    final exts = {'.mp4','.mov','.mkv','.avi','.m4v','.ts','.webm'};
+    final paths = (await Directory(_config.sourceDir).list().where((e) => e is File && exts.contains(p.extension(e.path).toLowerCase())).map((e) => e.path).toList())
+      ..sort();
+    final files = <VideoFile>[];
+    for (int i=0; i<paths.length; i++) {
+      final f = await FFprobe.probe(paths[i]);
+      if (f != null) files.add(f);
+    }
+    AppData.saveCache(_config.sourceDir, files);
     if (!mounted) return;
-
-    setState(() {
-      _files = files;
-      _scanning = false;
-      for (int i = 0; i < files.length; i++) {
-        if (files[i].tracks.any((t) => !t.isSilence)) _selected.add(i);
-      }
-      if (_files.isNotEmpty) _step = 1;
-    });
+    setState(() { _files = files; _scanning = false; for (int i=0; i<files.length; i++) { if (files[i].tracks.any((t) => !t.isSilence)) _sel.add(i); } });
   }
 
-  void _selectAll() =>
-      setState(() => _selected.addAll(List.generate(_files.length, (i) => i)));
-  void _selectNone() => setState(() => _selected.clear());
-  void _selectByTrackCount(int n) {
-    setState(() {
-      _selected.clear();
-      for (int i = 0; i < _files.length; i++) {
-        if (_files[i].trackCount == n) _selected.add(i);
-      }
-    });
-  }
+  void _selAll() => setState(() => _sel.addAll(List.generate(_files.length, (i) => i)));
+  void _selNone() => setState(() => _sel.clear());
+  void _selN(int n) { setState(() { _sel.clear(); for (int i=0; i<_files.length; i++) { if (_files[i].trackCount == n) _sel.add(i); } }); }
 
-  Future<void> _pickOutput() async {
+  Future<void> _pickOut() async {
     final d = await FilePicker.getDirectoryPath();
-    if (d != null) setState(() => _config.outputDir = d);
+    if (d != null) { _config.outputDir = d; AppData.saveConfig(_config); setState(() {}); }
   }
 
   Future<void> _start() async {
-    if (_selected.isEmpty) {
-      _snack(AppLocalizations.of(context)!.noFilesSelected);
-      return;
-    }
-
-    final map = <String, List<int>>{};
-    _progressTotal = 0;
-    for (final i in _selected) {
+    if (_sel.isEmpty) { _snack('No files selected'); return; }
+    _done = 0; _total = 0; _logs.clear();
+    for (final i in _sel) { _total += _files[i].tracks.where((t) => !t.isSilence).length; }
+    if (_total == 0) _total = 1;
+    setState(() { _running = true; _cancel = false; });
+    for (final i in _sel) {
+      if (_cancel) break;
       final f = _files[i];
-      final indices = f.tracks.where((t) => !t.isSilence).map((t) => t.index).toList();
-      if (indices.isNotEmpty) {
-        map[f.path] = indices;
-        _progressTotal += indices.length;
-      }
+      final ids = f.tracks.where((t) => !t.isSilence).map((t) => t.index).toList();
+      if (ids.isEmpty) continue;
+      await Extractor.run(
+        src: f.path, trackIds: ids, outDir: _config.outputDir,
+        format: _config.format, bitrate: _config.bitrate, loudnorm: _config.format == 'aac',
+        onLog: (l) { if (!mounted) return; setState(() => _logs.add(l)); WidgetsBinding.instance.addPostFrameCallback((_) { if (_logCtrl.hasClients) _logCtrl.jumpTo(_logCtrl.position.maxScrollExtent); }); },
+        onProgress: () { if (!mounted) return; setState(() => _done++); },
+        canceled: () => _cancel,
+      );
     }
-    if (_progressTotal == 0) _progressTotal = 1;
-
-    setState(() {
-      _running = true;
-      _cancelFlag = false;
-      _progressDone = 0;
-      _logLines.clear();
-    });
-
-    await ExtractService.extractTracks(
-      config: _config,
-      fileTracks: map,
-      onLog: (line) {
-        if (!mounted) return;
-        setState(() {
-          final isErr = line.startsWith('FAIL');
-          _logLines.add(LogLine(line, isErr));
-        });
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (_logCtrl.hasClients) {
-            _logCtrl.jumpTo(_logCtrl.position.maxScrollExtent);
-          }
-        });
-      },
-      onProgress: () {
-        if (!mounted) return;
-        setState(() => _progressDone++);
-      },
-      isCanceled: () => _cancelFlag,
-    );
-
     if (!mounted) return;
     setState(() => _running = false);
-    _snack(AppLocalizations.of(context)!.done(_progressDone));
+    _snack('Done — $_done tracks');
   }
 
-  void _cancel() => _cancelFlag = true;
-
-  void _snack(String msg) {
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
-  }
+  void _snack(String s) => ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(s)));
 
   @override
   Widget build(BuildContext context) {
-    final loc = AppLocalizations.of(context)!;
-    final theme = Theme.of(context);
-    final bottomH = (_running || _progressDone > 0) ? 56.0 : 0.0;
-
+    final t = Theme.of(context);
     return Scaffold(
-      appBar: AppBar(
-        title: Text(loc.appTitle),
-        centerTitle: true,
-      ),
-      body: Stepper(
-        currentStep: _step,
-        onStepContinue: _step < 2
-            ? () {
-                if (_step == 1 && _selected.isEmpty) {
-                  _snack(loc.noFilesSelected);
-                  return;
-                }
-                setState(() => _step++);
-              }
-            : null,
-        onStepCancel: _step > 0 ? () => setState(() => _step--) : null,
-        controlsBuilder: (ctx, details) => Padding(
-          padding: const EdgeInsets.only(top: 12),
-          child: Row(
-            children: [
-              if (details.onStepContinue != null)
-                FilledButton(
-                  onPressed: details.onStepContinue,
-                  child: Text(loc.stepProcess),
-                ),
-              if (details.onStepCancel != null) ...[
-                const SizedBox(width: 8),
-                OutlinedButton(
-                  onPressed: details.onStepCancel,
-                  child: const Text('Back'),
-                ),
-              ],
-            ],
-          ),
-        ),
-        steps: [
-          Step(
-            title: Text('${loc.stepSource}  ${_files.isEmpty ? "" : "(${_files.length})"}'),
-            isActive: _step >= 0,
-            state: _files.isNotEmpty ? StepState.complete : StepState.indexed,
-            content: _sourceStep(loc, theme),
-          ),
-          Step(
-            title: Text('${loc.stepSelect} (${_selected.length})'),
-            isActive: _step >= 1,
-            state: _selected.isNotEmpty ? StepState.complete : StepState.indexed,
-            content: _selectStep(loc, theme),
-          ),
-          Step(
-            title: Text(loc.stepProcess),
-            isActive: _step >= 2,
-            content: _processStep(loc, theme),
+      appBar: AppBar(title: const Text('Audio Extractor'), centerTitle: true,
+        actions: [
+          if (_files.isNotEmpty) Padding(
+            padding: const EdgeInsets.only(right: 12),
+            child: Text('${_files.length} files  ${_sel.isNotEmpty ? "| ${_sel.length} selected" : ""}', style: t.textTheme.bodySmall),
           ),
         ],
       ),
-      bottomNavigationBar: bottomH > 0 ? _bottomProgress(theme) : null,
-    );
-  }
-
-  // ── Step 1 ──
-
-  Widget _sourceStep(AppLocalizations loc, ThemeData theme) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          children: [
-            Expanded(
-              child: Text(_config.sourceDir,
-                  style: theme.textTheme.bodySmall, overflow: TextOverflow.ellipsis),
-            ),
-            const SizedBox(width: 8),
-            FilledButton.tonalIcon(
-              onPressed: _running ? null : _pickSource,
-              icon: const Icon(Icons.folder, size: 18),
-              label: Text(loc.browse),
-            ),
-            const SizedBox(width: 8),
-            FilledButton.tonalIcon(
-              onPressed: _running ? null : _scan,
-              icon: _scanning
-                  ? const SizedBox(width: 16, height: 16,
-                      child: CircularProgressIndicator(strokeWidth: 2))
-                  : const Icon(Icons.refresh, size: 18),
-              label: Text(_scanning ? loc.scanning : loc.scan),
-            ),
-          ],
-        ),
-        if (_files.isNotEmpty) ...[
-          const SizedBox(height: 8),
-          Text(loc.filesFound(_files.length),
-              style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.primary)),
-        ],
-      ],
-    );
-  }
-
-  // ── Step 2 ──
-
-  Widget _selectStep(AppLocalizations loc, ThemeData theme) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Wrap(
-          spacing: 6,
-          children: [
-            ActionChip(
-              label: Text(loc.selectAll),
-              onPressed: _running ? null : _selectAll,
-              visualDensity: VisualDensity.compact,
-            ),
-            ActionChip(
-              label: Text(loc.selectNone),
-              onPressed: _running ? null : _selectNone,
-              visualDensity: VisualDensity.compact,
-            ),
-            ActionChip(
-              label: Text(loc.select1Track),
-              onPressed: _running ? null : () => _selectByTrackCount(1),
-              visualDensity: VisualDensity.compact,
-            ),
-            ActionChip(
-              label: Text(loc.select5Track),
-              onPressed: _running ? null : () => _selectByTrackCount(5),
-              visualDensity: VisualDensity.compact,
-            ),
-          ],
-        ),
-        const SizedBox(height: 8),
-        if (_files.isEmpty)
-          Center(
-            child: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 32),
-              child: Text(loc.scanFirst,
-                  style: theme.textTheme.bodyMedium
-                      ?.copyWith(color: theme.colorScheme.onSurfaceVariant)),
-            ),
-          )
-        else
-          SizedBox(
-            height: 300,
-            child: ListView.builder(
-              itemCount: _files.length,
-              itemBuilder: (_, i) => _fileTile(i, loc, theme),
-            ),
-          ),
-      ],
-    );
-  }
-
-  Widget _fileTile(int i, AppLocalizations loc, ThemeData theme) {
-    final f = _files[i];
-    final checked = _selected.contains(i);
-    return Card(
-      margin: const EdgeInsets.symmetric(vertical: 2),
-      child: ExpansionTile(
-        leading: Checkbox(
-          value: checked,
-          onChanged: _running
-              ? null
-              : (v) => setState(() {
-                    if (v == true) {
-                      _selected.add(i);
-                    } else {
-                      _selected.remove(i);
-                    }
-                  }),
-        ),
-        title: Text(f.name, style: theme.textTheme.bodyMedium, overflow: TextOverflow.ellipsis),
-        subtitle: Text(
-          '${f.trackCount} ${loc.tracks} | ${f.sizeLabel} | ${f.durationLabel}',
-          style: theme.textTheme.bodySmall,
-        ),
-        children: f.tracks.map((t) {
-          final tag = t.isSilence ? ' ⚠ silence' : '';
-          return Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 2),
-            child: Text(
-              '  ${loc.trackDetail(t.index, t.codec, t.channels, (t.sampleRate / 1000).toStringAsFixed(0), t.bitRateLabel)}$tag',
-              style: theme.textTheme.labelSmall?.copyWith(
-                color: t.isSilence ? Colors.orange : null,
+      body: Column(
+        children: [
+          // ── Source ──
+          _section(Container(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+            color: t.colorScheme.surfaceContainerHighest,
+            child: Row(children: [
+              Expanded(child: Text(_config.sourceDir.isEmpty ? '(no directory)' : _config.sourceDir,
+                  style: t.textTheme.bodySmall, overflow: TextOverflow.ellipsis)),
+              const SizedBox(width: 4),
+              ActionChip(label: const Text('Browse'), onPressed: _running ? null : _pickSource, visualDensity: VisualDensity.compact),
+              const SizedBox(width: 4),
+              ActionChip(
+                label: Text(_scanning ? 'Scanning...' : 'Scan'),
+                onPressed: _running ? null : _scan, visualDensity: VisualDensity.compact,
+                avatar: _scanning ? const SizedBox(width: 12, height: 12, child: CircularProgressIndicator(strokeWidth: 2)) : null,
               ),
-            ),
-          );
-        }).toList(),
-      ),
-    );
-  }
+            ]),
+          )),
 
-  // ── Step 3 ──
-
-  Widget _processStep(AppLocalizations loc, ThemeData theme) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          children: [
-            SizedBox(
-              width: 130,
-              child: DropdownButtonFormField<String>(
-                initialValue: _config.format,
-                decoration: const InputDecoration(
-                    labelText: 'Format',
-                    isDense: true,
-                    contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10)),
-                items: ['aac', 'wav', 'flac']
-                    .map((f) => DropdownMenuItem(value: f, child: Text(f.toUpperCase())))
-                    .toList(),
-                onChanged: _running ? null : (v) {
-                    setState(() {
-                      _config.format = v!;
-                      _config.bitrate = v == 'aac' ? '384k' : '-';
-                    });
-                  },
-              ),
+          // ── Filters ──
+          if (_files.isNotEmpty)
+            Container(
+              padding: const EdgeInsets.fromLTRB(16, 6, 16, 6),
+              child: Row(children: [
+                Text('Select: ', style: t.textTheme.labelSmall),
+                const SizedBox(width: 4),
+                _chip('All', _selAll), _chip('None', _selNone), _chip('1-Track', () => _selN(1)), _chip('5-Track', () => _selN(5)),
+              ]),
             ),
-            const SizedBox(width: 12),
-            if (_config.format == 'aac')
-              SizedBox(
-                width: 110,
-                child: DropdownButtonFormField<String>(
-                  initialValue: _config.bitrate,
-                  decoration: const InputDecoration(
-                      labelText: 'Bitrate',
-                      isDense: true,
-                      contentPadding:
-                          EdgeInsets.symmetric(horizontal: 12, vertical: 10)),
-                  items: ['128k', '192k', '256k', '320k', '384k', '512k']
-                      .map((b) => DropdownMenuItem(value: b, child: Text(b)))
-                      .toList(),
-                  onChanged: _running ? null : (v) => _config.bitrate = v!,
+
+          // ── File List ──
+          Expanded(
+            child: _files.isEmpty
+              ? Center(child: Text(_scanning ? 'Scanning...' : 'Select a directory and scan', style: t.textTheme.bodyMedium?.copyWith(color: t.colorScheme.onSurfaceVariant)))
+              : ListView.builder(
+                  itemCount: _files.length,
+                  itemBuilder: (_, i) => _fileTile(i, t),
                 ),
-              ),
-          ],
-        ),
-        const SizedBox(height: 12),
-        if (_config.format == 'aac')
-          Card(
-            color: theme.colorScheme.secondaryContainer,
-            child: Padding(
-              padding: const EdgeInsets.all(12),
-              child: Row(
-                children: [
-                  Icon(Icons.volume_up, size: 20,
-                      color: theme.colorScheme.onSecondaryContainer),
+          ),
+
+          // ── Settings Bar ──
+          _section(Container(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+            color: t.colorScheme.surfaceContainerHigh,
+            child: Column(children: [
+              Row(children: [
+                SizedBox(width: 100, child: DropdownButtonFormField<String>(
+                  initialValue: _config.format, isDense: true,
+                  decoration: const InputDecoration(labelText: 'Format', contentPadding: EdgeInsets.symmetric(horizontal: 8, vertical: 8), border: OutlineInputBorder()),
+                  items: ['aac','wav','flac'].map((f) => DropdownMenuItem(value: f, child: Text(f.toUpperCase(), style: const TextStyle(fontSize: 13)))).toList(),
+                  onChanged: _running ? null : (v) { _config.format = v!; _config.bitrate = v == 'aac' ? '384k' : '-'; AppData.saveConfig(_config); setState(() {}); },
+                )),
+                if (_config.format == 'aac') ...[
                   const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(loc.loudnessDesc,
-                        style: theme.textTheme.bodySmall?.copyWith(
-                            color: theme.colorScheme.onSecondaryContainer)),
-                  ),
+                  SizedBox(width: 90, child: DropdownButtonFormField<String>(
+                    initialValue: _config.bitrate, isDense: true,
+                    decoration: const InputDecoration(labelText: 'Bitrate', contentPadding: EdgeInsets.symmetric(horizontal: 8, vertical: 8), border: OutlineInputBorder()),
+                    items: ['128k','192k','256k','320k','384k','512k'].map((b) => DropdownMenuItem(value: b, child: Text(b, style: const TextStyle(fontSize: 13)))).toList(),
+                    onChanged: _running ? null : (v) { _config.bitrate = v!; AppData.saveConfig(_config); setState(() {}); },
+                  )),
+                  const SizedBox(width: 8),
+                  Text('-14 LUFS', style: t.textTheme.labelSmall),
                 ],
-              ),
-            ),
+                const Spacer(),
+                FilledButton.icon(
+                  onPressed: _running ? null : _start,
+                  icon: const Icon(Icons.play_arrow, size: 18), label: const Text('Start'),
+                  style: FilledButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10)),
+                ),
+              ]),
+              const SizedBox(height: 4),
+              Row(children: [
+                Expanded(child: Text('Output: ${_config.outputDir}', style: t.textTheme.labelSmall?.copyWith(color: t.colorScheme.onSurfaceVariant), overflow: TextOverflow.ellipsis)),
+                const SizedBox(width: 4),
+                TextButton(onPressed: _running ? null : _pickOut, child: const Text('Change', style: TextStyle(fontSize: 11))),
+              ]),
+            ]),
+          )),
+
+          // ── Progress ──
+          if (_running || _done > 0) Container(
+            padding: const EdgeInsets.fromLTRB(16, 6, 16, 8),
+            decoration: BoxDecoration(color: t.colorScheme.surfaceContainer, border: Border(top: BorderSide(color: t.dividerColor))),
+            child: Row(children: [
+              Expanded(child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+                LinearProgressIndicator(value: _total > 0 ? _done / _total : 0),
+                const SizedBox(height: 4),
+                Text('$_done / $_total tracks', style: t.textTheme.labelSmall),
+              ])),
+              if (_running) ...[
+                const SizedBox(width: 8),
+                SizedBox(height: 28, child: OutlinedButton.icon(
+                  onPressed: () => _cancel = true,
+                  icon: const Icon(Icons.stop, size: 14), label: const Text('Cancel', style: TextStyle(fontSize: 11)),
+                  style: OutlinedButton.styleFrom(foregroundColor: t.colorScheme.error, padding: const EdgeInsets.symmetric(horizontal: 10)),
+                )),
+              ],
+            ]),
           ),
-        const SizedBox(height: 12),
-        Row(
-          children: [
-            Expanded(
-              child: Text(_config.outputDir,
-                  style: theme.textTheme.bodySmall, overflow: TextOverflow.ellipsis),
-            ),
-            const SizedBox(width: 8),
-            FilledButton.tonalIcon(
-              onPressed: _running ? null : _pickOutput,
-              icon: const Icon(Icons.folder, size: 18),
-              label: Text(loc.browse),
-            ),
-          ],
-        ),
-        const SizedBox(height: 12),
-        SizedBox(
-          width: double.infinity,
-          child: FilledButton.icon(
-            onPressed: _running ? null : _start,
-            icon: const Icon(Icons.play_arrow),
-            label: Text(loc.start),
-            style: FilledButton.styleFrom(padding: const EdgeInsets.symmetric(vertical: 14)),
-          ),
-        ),
-        if (_logLines.isNotEmpty) ...[
-          const SizedBox(height: 12),
-          Text('${loc.log} (${_logLines.length})',
-              style: theme.textTheme.labelMedium),
-          const SizedBox(height: 4),
-          Container(
-            height: 180,
-            decoration: BoxDecoration(
-              color: theme.colorScheme.surfaceContainerHighest,
-              borderRadius: BorderRadius.circular(8),
-            ),
-            padding: const EdgeInsets.all(8),
+
+          // ── Log ──
+          if (_logs.isNotEmpty) Container(
+            height: 140,
+            decoration: BoxDecoration(color: t.colorScheme.surfaceContainerHighest, border: Border(top: BorderSide(color: t.dividerColor))),
+            padding: const EdgeInsets.all(6),
             child: ListView.builder(
               controller: _logCtrl,
-              itemCount: _logLines.length,
+              itemCount: _logs.length,
               itemBuilder: (_, i) {
-                final l = _logLines[i];
-                return Text(l.text,
-                    style: TextStyle(
-                      fontFamily: 'monospace',
-                      fontSize: 11,
-                      color: l.isError ? theme.colorScheme.error : null,
-                    ));
+                final l = _logs[i];
+                return Text(l, style: TextStyle(fontFamily: 'monospace', fontSize: 10, color: l.startsWith('FAIL') ? t.colorScheme.error : null));
               },
             ),
           ),
         ],
-      ],
-    );
-  }
-
-  // ── Bottom Progress ──
-
-  Widget _bottomProgress(ThemeData theme) {
-    final pct = _progressTotal > 0 ? _progressDone / _progressTotal : 0.0;
-    return Container(
-      padding: const EdgeInsets.fromLTRB(16, 6, 16, 10),
-      decoration: BoxDecoration(
-        color: theme.colorScheme.surfaceContainer,
-        border: Border(top: BorderSide(color: theme.dividerColor)),
-      ),
-      child: Row(
-        children: [
-          Expanded(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                LinearProgressIndicator(value: pct),
-                const SizedBox(height: 4),
-                Text(
-                  AppLocalizations.of(context)!.processing(_progressDone, _progressTotal),
-                  style: theme.textTheme.labelSmall,
-                ),
-              ],
-            ),
-          ),
-          if (_running) ...[
-            const SizedBox(width: 12),
-            SizedBox(
-              height: 30,
-              child: OutlinedButton.icon(
-                onPressed: _cancel,
-                icon: const Icon(Icons.stop, size: 14),
-                label: const Text('Cancel', style: TextStyle(fontSize: 11)),
-                style: OutlinedButton.styleFrom(
-                    foregroundColor: theme.colorScheme.error,
-                    padding: const EdgeInsets.symmetric(horizontal: 10)),
-              ),
-            ),
-          ],
-        ],
       ),
     );
   }
-}
 
-class LogLine {
-  final String text;
-  final bool isError;
-  const LogLine(this.text, this.isError);
+  Widget _section(Widget w) => w;
+  Widget _chip(String label, VoidCallback onTap) => Padding(
+    padding: const EdgeInsets.only(right: 4),
+    child: ActionChip(label: Text(label, style: const TextStyle(fontSize: 11)), onPressed: _running ? null : onTap, visualDensity: VisualDensity.compact, padding: const EdgeInsets.symmetric(horizontal: 4)),
+  );
+
+  Widget _fileTile(int i, ThemeData t) {
+    final f = _files[i];
+    final checked = _sel.contains(i);
+    return InkWell(
+      onTap: _running ? null : () => setState(() { if (checked) _sel.remove(i); else _sel.add(i); }),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+        decoration: BoxDecoration(border: Border(bottom: BorderSide(color: t.dividerColor))),
+        child: Row(children: [
+          Checkbox(value: checked, onChanged: _running ? null : (v) => setState(() { if (v == true) _sel.add(i); else _sel.remove(i); }), visualDensity: VisualDensity.compact),
+          const SizedBox(width: 4),
+          Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text(f.name, style: t.textTheme.bodySmall, overflow: TextOverflow.ellipsis),
+            Text('${f.trackCount} tracks | ${f.sizeLabel} | ${f.durLabel}', style: t.textTheme.labelSmall?.copyWith(color: t.colorScheme.onSurfaceVariant)),
+            if (f.trackCount > 0) Text(f.tracks.map((t) => t.detail).join('  |  '), style: t.textTheme.labelSmall?.copyWith(color: t.colorScheme.onSurfaceVariant, fontSize: 10), overflow: TextOverflow.ellipsis),
+          ])),
+        ]),
+      ),
+    );
+  }
 }
