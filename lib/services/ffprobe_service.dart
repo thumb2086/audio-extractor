@@ -26,16 +26,14 @@ class FFprobeService {
 
   static Future<VideoFile?> _probe(String path) async {
     try {
-      final proc = await Process.run(
-        'ffprobe',
-        [
-          '-v', 'quiet',
-          '-print_format', 'json',
-          '-show_entries',
-          'stream=index,codec_type,codec_name,channels,sample_rate,bit_rate:format=duration,size',
-          path,
-        ],
-      ).timeout(const Duration(seconds: 30));
+      final proc = await Process.run('ffprobe', [
+        '-v', 'quiet',
+        '-print_format', 'json',
+        '-show_entries',
+        'stream=index,codec_type,codec_name,channels,sample_rate,bit_rate:format=duration,size',
+        path,
+      ]).timeout(const Duration(seconds: 30));
+
       if (proc.exitCode != 0) return null;
 
       final data = jsonDecode(proc.stdout as String) as Map<String, dynamic>;

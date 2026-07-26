@@ -1,38 +1,36 @@
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
+import '../models/extract_config.dart';
 
 typedef LogCallback = void Function(String line);
 
 class ExtractService {
   static Future<void> extractTracks({
-    required List<String> sourcePaths,
-    required List<List<int>> trackIndices,
-    required String outputDir,
-    required String format,
-    required String bitrate,
+    required ExtractConfig config,
+    required Map<String, List<int>> fileTracks,
     required LogCallback onLog,
     required VoidCallback onProgress,
-    bool Function()? isCanceled,
+    required bool Function() isCanceled,
   }) async {
-    final outDir = Directory(outputDir);
+    final outDir = Directory(config.outputDir);
     if (!await outDir.exists()) {
       await outDir.create(recursive: true);
     }
 
-    for (int fi = 0; fi < sourcePaths.length; fi++) {
-      if (isCanceled != null && isCanceled()) break;
-      final src = sourcePaths[fi];
+    for (final entry in fileTracks.entries) {
+      if (isCanceled()) break;
+      final src = entry.key;
       final stem = p.basenameWithoutExtension(src);
 
-      for (final tidx in trackIndices[fi]) {
-        if (isCanceled != null && isCanceled()) break;
-        final ext = _ext(format);
+      for (final tidx in entry.value) {
+        if (isCanceled()) break;
+        final ext = _ext(config.format);
         final outName = '${stem}_track$tidx$ext';
-        final outPath = p.join(outputDir, outName);
+        final outPath = p.join(config.outputDir, outName);
 
         if (await File(outPath).exists()) {
-          onLog('  SKIP $outName (exists)');
+          onLog('SKIP $outName (exists)');
           onProgress();
           continue;
         }
@@ -44,11 +42,14 @@ class ExtractService {
           '-vn',
         ];
 
-        if (format == 'aac') {
-          args.addAll(['-c:a', 'aac', '-b:a', bitrate]);
-        } else if (format == 'flac') {
+        if (config.format == 'aac') {
+          args.addAll(['-c:a', 'aac', '-b:a', config.bitrate]);
+          if (config.useLoudnorm) {
+            args.addAll(['-af', config.lufsFilter]);
+          }
+        } else if (config.format == 'flac') {
           args.addAll(['-c:a', 'flac']);
-        } else if (format == 'wav') {
+        } else if (config.format == 'wav') {
           args.addAll(['-c:a', 'pcm_s16le']);
         }
         args.add(outPath);
@@ -57,14 +58,14 @@ class ExtractService {
           final proc = await Process.run('ffmpeg', args)
               .timeout(const Duration(hours: 1));
           if (proc.exitCode == 0) {
-            onLog('  OK  $outName');
+            onLog('OK  $outName');
           } else {
             var err = proc.stderr as String;
             if (err.length > 200) err = err.substring(0, 200);
-            onLog('  FAIL $outName: ${err.replaceAll('\n', ' ')}');
+            onLog('FAIL $outName: ${err.replaceAll('\n', ' ')}');
           }
         } catch (e) {
-          onLog('  FAIL $outName: $e');
+          onLog('FAIL $outName: $e');
         }
         onProgress();
       }

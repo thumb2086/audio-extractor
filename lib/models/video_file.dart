@@ -5,7 +5,7 @@ class AudioTrack {
   final int sampleRate;
   final int bitRate;
 
-  AudioTrack({
+  const AudioTrack({
     required this.index,
     required this.codec,
     required this.channels,
@@ -16,14 +16,18 @@ class AudioTrack {
   factory AudioTrack.fromJson(Map<String, dynamic> json) => AudioTrack(
         index: json['index'] as int,
         codec: json['codec_name'] as String? ?? '?',
-        channels: json['channels'] as int? ?? 0,
+        channels: int.tryParse(json['channels']?.toString() ?? '') ?? 0,
         sampleRate: int.tryParse(json['sample_rate']?.toString() ?? '') ?? 0,
         bitRate: int.tryParse(json['bit_rate']?.toString() ?? '') ?? 0,
       );
 
   String get channelsLabel => channels == 0 ? '?' : '${channels}ch';
-  String get sampleRateLabel => sampleRate == 0 ? '?' : '${(sampleRate / 1000).toStringAsFixed(0)}kHz';
-  String get bitRateLabel => bitRate == 0 ? '?' : '${(bitRate / 1000).toStringAsFixed(0)}k';
+  String get sampleRateLabel =>
+      sampleRate == 0 ? '?' : '${(sampleRate / 1000).toStringAsFixed(0)}kHz';
+  String get bitRateLabel =>
+      bitRate == 0 ? '?' : '${(bitRate / 1000).toStringAsFixed(0)}k';
+
+  bool get isSilence => bitRate > 0 && bitRate < 10000;
 }
 
 class VideoFile {
@@ -33,7 +37,7 @@ class VideoFile {
   final double duration;
   final List<AudioTrack> tracks;
 
-  VideoFile({
+  const VideoFile({
     required this.path,
     required this.name,
     required this.size,
@@ -47,7 +51,9 @@ class VideoFile {
     final b = size;
     if (b < 1024) return '${b}B';
     if (b < 1024 * 1024) return '${(b / 1024).toStringAsFixed(1)}KB';
-    if (b < 1024 * 1024 * 1024) return '${(b / 1024 / 1024).toStringAsFixed(1)}MB';
+    if (b < 1024 * 1024 * 1024) {
+      return '${(b / 1024 / 1024).toStringAsFixed(1)}MB';
+    }
     return '${(b / 1024 / 1024 / 1024).toStringAsFixed(1)}GB';
   }
 
